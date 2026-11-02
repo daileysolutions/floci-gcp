@@ -7,24 +7,27 @@ import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import org.jboss.logging.Logger;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /**
  * JSON file-backed persistent storage.
  * Loads all data into memory on startup for fast reads.
- * Write-through on every put/delete.
+ * Write-through on every put/delete, or once at the end of a write batch.
  * Uses atomic writes (temp file + rename) for safety.
+ * Failed writes restore the previous key/value references and propagate the error.
  */
 public class PersistentStorage<K, V> implements StorageBackend<K, V> {
 
@@ -34,6 +37,8 @@ public class PersistentStorage<K, V> implements StorageBackend<K, V> {
     private final Path filePath;
     private final ObjectMapper objectMapper;
     private final TypeReference<Map<K, V>> typeReference;
+    private boolean batching;
+    private boolean batchDirty;
 
     public PersistentStorage(Path filePath, TypeReference<Map<K, V>> typeReference) {
         this.filePath = filePath;
@@ -45,24 +50,58 @@ public class PersistentStorage<K, V> implements StorageBackend<K, V> {
     }
 
     @Override
-    public void put(K key, V value) {
-        store.put(key, value);
-        persistToDisk();
+    public synchronized void put(K key, V value) {
+        V previous = store.put(key, value);
+        try {
+            persistMutation();
+        } catch (RuntimeException | Error e) {
+            restore(key, previous);
+            throw e;
+        }
     }
 
     @Override
-    public Optional<V> get(K key) {
+    public synchronized Optional<V> get(K key) {
         return Optional.ofNullable(store.get(key));
     }
 
     @Override
-    public void delete(K key) {
-        store.remove(key);
-        persistToDisk();
+    public synchronized void delete(K key) {
+        V previous = store.remove(key);
+        try {
+            persistMutation();
+        } catch (RuntimeException | Error e) {
+            restore(key, previous);
+            throw e;
+        }
     }
 
     @Override
-    public List<V> scan(Predicate<K> keyFilter) {
+    public synchronized <T> T writeBatch(Supplier<T> writes) {
+        if (batching) {
+            return writes.get();
+        }
+        Map<K, V> previous = new HashMap<>(store);
+        batching = true;
+        batchDirty = false;
+        try {
+            T result = writes.get();
+            if (batchDirty) {
+                persistToDisk();
+            }
+            return result;
+        } catch (RuntimeException | Error e) {
+            store.clear();
+            store.putAll(previous);
+            throw e;
+        } finally {
+            batching = false;
+            batchDirty = false;
+        }
+    }
+
+    @Override
+    public synchronized List<V> scan(Predicate<K> keyFilter) {
         return store.entrySet().stream()
                 .filter(e -> keyFilter.test(e.getKey()))
                 .map(Map.Entry::getValue)
@@ -70,17 +109,17 @@ public class PersistentStorage<K, V> implements StorageBackend<K, V> {
     }
 
     @Override
-    public Set<K> keys() {
-        return Collections.unmodifiableSet(store.keySet());
+    public synchronized Set<K> keys() {
+        return Set.copyOf(store.keySet());
     }
 
     @Override
-    public void flush() {
-        persistToDisk();
+    public synchronized void flush() {
+        persistMutation();
     }
 
     @Override
-    public void load() {
+    public synchronized void load() {
         if (!Files.exists(filePath)) {
             LOG.debugv("No persistent file found at {0}, starting with empty store", filePath);
             return;
@@ -114,9 +153,28 @@ public class PersistentStorage<K, V> implements StorageBackend<K, V> {
     }
 
     @Override
-    public void clear() {
-        store.clear();
-        persistToDisk();
+    public synchronized void clear() {
+        writeBatch(() -> {
+            store.clear();
+            persistMutation();
+            return null;
+        });
+    }
+
+    private void restore(K key, V previous) {
+        if (previous == null) {
+            store.remove(key);
+        } else {
+            store.put(key, previous);
+        }
+    }
+
+    private void persistMutation() {
+        if (batching) {
+            batchDirty = true;
+        } else {
+            persistToDisk();
+        }
     }
 
     private synchronized void persistToDisk() {
@@ -126,7 +184,7 @@ public class PersistentStorage<K, V> implements StorageBackend<K, V> {
             objectMapper.writeValue(tempFile.toFile(), store);
             Files.move(tempFile, filePath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         } catch (IOException e) {
-            LOG.errorv(e, "Failed to persist data to {0}", filePath);
+            throw new UncheckedIOException("Failed to persist data to " + filePath, e);
         }
     }
 }

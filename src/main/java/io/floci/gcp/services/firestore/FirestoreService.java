@@ -85,7 +85,7 @@ public class FirestoreService {
     public WriteCommitResult applyWrite(Write write, Instant commitTime) {
         synchronized (writeLock) {
             checkPrecondition(write);
-            return applyWriteUnchecked(write, commitTime);
+            return documentStore.writeBatch(() -> applyWriteUnchecked(write, commitTime));
         }
     }
 
@@ -99,10 +99,13 @@ public class FirestoreService {
             for (Write write : writes) {
                 checkPrecondition(write);
             }
-            List<WriteCommitResult> results = new ArrayList<>(writes.size());
-            for (Write write : writes) {
-                results.add(applyWriteUnchecked(write, commitTime));
-            }
+            List<WriteCommitResult> results = documentStore.writeBatch(() -> {
+                List<WriteCommitResult> applied = new ArrayList<>(writes.size());
+                for (Write write : writes) {
+                    applied.add(applyWriteUnchecked(write, commitTime));
+                }
+                return applied;
+            });
             discardTransaction(transactionId);
             return results;
         }

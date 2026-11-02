@@ -10,6 +10,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /**
@@ -47,6 +48,11 @@ public class ProjectAwareStorageBackend<V> implements StorageBackend<String, V> 
     @Override
     public void delete(String key) {
         delegate.delete(prefixed(key));
+    }
+
+    @Override
+    public <T> T writeBatch(Supplier<T> writes) {
+        return delegate.writeBatch(writes);
     }
 
     @Override

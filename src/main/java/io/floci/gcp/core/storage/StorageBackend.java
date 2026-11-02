@@ -4,6 +4,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Generic storage abstraction for GCP emulator services.
@@ -18,6 +19,15 @@ public interface StorageBackend<K, V> {
     Optional<V> get(K key);
 
     void delete(K key);
+
+    /**
+     * Group related mutations so write-through backends can persist them together.
+     * Other backends retain their existing persistence policy. Values must be replaced
+     * through put/delete rather than modified in place inside the batch.
+     */
+    default <T> T writeBatch(Supplier<T> writes) {
+        return writes.get();
+    }
 
     /**
      * Return a new mutable list of values whose keys pass the filter. Callers may sort,
